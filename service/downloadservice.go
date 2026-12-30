@@ -594,12 +594,11 @@ func pathExists(path string) error {
 }
 
 func (d *BatchDownloadService) SetData(sources_ []RepoInfo, metric_ string) error {
-	d.Metric = metric_
-	maxLength := 0
+	// 同一协程会复用实例，当前指标没有合法月份时也不能沿用上一指标的日期。
+	*d = BatchDownloadService{Metric: metric_}
 	for _, repo := range sources_ {
-		if len(repo.Dates) > maxLength {
+		if len(repo.Dates) > len(d.Dates) {
 			d.Dates = repo.Dates
-			maxLength = len(d.Dates)
 		}
 	}
 

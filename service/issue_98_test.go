@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -184,5 +186,43 @@ func TestMonthlyDownloadEmpty(t *testing.T) {
 				t.Errorf("unexpected download for empty input: %+v", d)
 			}
 		})
+	}
+}
+
+func TestBatchDownloadMonthlyReuse(t *testing.T) {
+	var d BatchDownloadService
+	setMetric := func(metric, body string) {
+		t.Helper()
+		info := monthlyResponse(t, metric, body)
+		if err := d.SetData([]RepoInfo{info}, metric); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	setMetric("openrank", `{"2023-01":4.5}`)
+	if d.Cols != 1 || !reflect.DeepEqual(d.Dates, []string{"2023-01"}) || !reflect.DeepEqual(d.Data["org/repo"], []interface{}{4.5}) {
+		t.Fatalf("unexpected openrank data: %+v", d)
+	}
+
+	setMetric("activity", `{"2023":99,"2023Q1":4}`)
+	row, ok := d.Data["org/repo"]
+	if len(d.Dates) != 0 || d.Cols != 0 || d.Rows != 1 || !ok || len(row) != 0 {
+		t.Errorf("expected a repository row without month columns: %+v", d)
+	}
+	dir := t.TempDir()
+	if err := d.Download(dir); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "activity.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "RepoName\norg/repo\n" {
+		t.Errorf("unexpected activity CSV: %q", data)
+	}
+
+	setMetric("stars", `{"2023-02":0}`)
+	if d.Cols != 1 || !reflect.DeepEqual(d.Dates, []string{"2023-02"}) || !reflect.DeepEqual(d.Data["org/repo"], []interface{}{0.0}) {
+		t.Errorf("unexpected stars data after empty metric: %+v", d)
 	}
 }
