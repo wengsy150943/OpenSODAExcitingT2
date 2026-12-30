@@ -153,21 +153,39 @@ func GetUrlContent(url string, repo string, metric string) RepoInfo {
 		}
 		return retr
 	}
-	return monthlyRepoInfo(repo, repoURL, metric, temp)
+	return monthlyRepoInfo(repo, repoURL, strings.ToLower(metric), temp)
+}
+
+// 只隔离 SQLite 读写，命中、刷新和插入共用同一套指标查询逻辑。
+type repoMetricCache struct {
+	read   func(*utils.CachedRepoInfo, string, string) error
+	insert func(string, string, string, string, []string, map[string]map[string]interface{}) error
+	update func(string, string, utils.Datestype, utils.Datatype) error
+}
+
+func sqliteRepoCache() repoMetricCache {
+	if !utils.TableExist("cached_repo_infos") {
+		utils.CreateTable(utils.CachedRepoInfo{})
+	}
+	return repoMetricCache{
+		read:   utils.ReadQuerySingleMetric,
+		insert: utils.InsertSingleQuery,
+		update: utils.UpdateSingleRow,
+	}
 }
 
 func GetRepoInfoOfMetric(repo, metric string) RepoInfo {
-	BaseURL := "https://oss.x-lab.info/open_digger/github/"
-	url := BaseURL + repo + "/" + strings.ToLower(metric) + ".json"
-	//判断是否已经创建了缓存表
-	exists := utils.TableExist("cached_repo_infos")
-	if !exists {
-		utils.CreateTable(utils.CachedRepoInfo{})
-	}
+	return sqliteRepoCache().query(repo, metric)
+}
+
+func (cache repoMetricCache) query(repo, metric string) RepoInfo {
+	// SQLite 查询使用小写键，缓存内容、请求路径和写回也必须使用同一个键。
+	metric = strings.ToLower(metric)
+	url := "https://oss.x-lab.info/open_digger/github/" + repo + "/" + metric + ".json"
 	cachedrepoinfo := utils.CachedRepoInfo{}
 	name := repo[strings.LastIndexByte(repo, '/')+1:]
 	//先去缓存中查询该repo的信息是否被缓存
-	err := utils.ReadQuerySingleMetric(&cachedrepoinfo, repo, metric)
+	err := cache.read(&cachedrepoinfo, repo, metric)
 	//若缓存在sqlite中，则将缓存的值返回
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		//判断缓存是否最新
@@ -178,7 +196,7 @@ func GetRepoInfoOfMetric(repo, metric string) RepoInfo {
 		//更新时间超过24小时则重新获取并更新缓存
 		if duration > 24*time.Hour {
 			temp := GetUrlContent(url, repo, metric)
-			err := utils.UpdateSingleRow(repo, metric, temp.Dates, temp.Data)
+			err := cache.update(repo, metric, temp.Dates, temp.Data)
 			if err != nil {
 				panic("update" + repo + " " + metric + " faild")
 			}
@@ -191,13 +209,18 @@ func GetRepoInfoOfMetric(repo, metric string) RepoInfo {
 	ret := GetUrlContent(url, repo, metric)
 	ret.RepoName = name
 	//查询结果插入缓存
-	utils.InsertSingleQuery(repo, ret.RepoUrl, metric, "", ret.Dates, ret.Data)
+	cache.insert(repo, ret.RepoUrl, metric, "", ret.Dates, ret.Data)
 
 	return ret
 }
 
 func GetCertainRepoInfo(repo, metric, month string) RepoInfo {
-	repoInfo := GetRepoInfoOfMetric(repo, metric)
+	return sqliteRepoCache().queryMonth(repo, metric, month)
+}
+
+func (cache repoMetricCache) queryMonth(repo, metric, month string) RepoInfo {
+	metric = strings.ToLower(metric)
+	repoInfo := cache.query(repo, metric)
 	repoInfo.Month = month
 
 	// 单月查询不能把已过滤的键或没有数据的月份重新写回结果。

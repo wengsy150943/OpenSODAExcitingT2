@@ -9,8 +9,10 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"exciting-opendigger/utils"
+	"gorm.io/gorm"
 )
 
 type monthlyTransport struct {
@@ -225,4 +227,155 @@ func TestBatchDownloadMonthlyReuse(t *testing.T) {
 	if d.Cols != 1 || !reflect.DeepEqual(d.Dates, []string{"2023-02"}) || !reflect.DeepEqual(d.Data["org/repo"], []interface{}{0.0}) {
 		t.Errorf("unexpected stars data after empty metric: %+v", d)
 	}
+}
+
+func TestRepoMetricCacheKeys(t *testing.T) {
+	const repo = "Org/Repo"
+	const repoURL = "https://github.com/Org/Repo"
+	const baseURL = "https://oss.x-lab.info/open_digger/github/Org/Repo/"
+
+	cached := func(t *testing.T, raw string) utils.CachedRepoInfo {
+		t.Helper()
+		row := utils.CachedRepoInfo{Reponame: repo, Repourl: repoURL}
+		row.UpdatedAt = time.Now()
+		if err := row.Dates.Scan("2023,2023Q1,2023-02,2023-01"); err != nil {
+			t.Fatal(err)
+		}
+		if err := row.Data.Scan([]byte(raw)); err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+
+	// 存储桩按传入的键精确读写，不替生产代码规范化指标或筛选月份。
+	store := func(t *testing.T, rows map[string]utils.CachedRepoInfo) repoMetricCache {
+		old := http.DefaultTransport
+		http.DefaultTransport = monthlyTransport{} // 默认拒绝任何 HTTP 请求
+		t.Cleanup(func() { http.DefaultTransport = old })
+		return repoMetricCache{
+			read: func(dst *utils.CachedRepoInfo, name, key string) error {
+				if name != repo {
+					t.Fatalf("unexpected repository: %q", name)
+				}
+				row, ok := rows[key]
+				if !ok {
+					return gorm.ErrRecordNotFound
+				}
+				*dst = row
+				return nil
+			},
+			insert: func(name, url, key, month string, dates []string, data map[string]map[string]interface{}) error {
+				if _, exists := rows[key]; exists || name != repo || url != repoURL || month != "" {
+					t.Fatalf("unexpected insert: %q %q %q %q", name, url, key, month)
+				}
+				row := utils.CachedRepoInfo{Reponame: name, Repourl: url, Metric: key, Dates: dates, Data: data}
+				row.UpdatedAt = time.Now()
+				rows[key] = row
+				return nil
+			},
+			update: func(name, key string, dates utils.Datestype, data utils.Datatype) error {
+				row, ok := rows[key]
+				if !ok || name != repo {
+					t.Fatalf("unexpected update: %q %q", name, key)
+				}
+				row.Dates, row.Data, row.UpdatedAt = dates, data, time.Now()
+				rows[key] = row
+				return nil
+			},
+		}
+	}
+
+	t.Run("lowercase hit and downloads", func(t *testing.T) {
+		const raw = `{"openrank":{"2023-02":0,"2023":99,"2023Q1":8,"2023-01":4.5,"2023-01-raw":7}}`
+		row := cached(t, raw)
+		rows := map[string]utils.CachedRepoInfo{"openrank": row}
+		cache := store(t, rows)
+		info := cache.query(repo, "OpenRank")
+		want := map[string]map[string]interface{}{"openrank": {"2023-01": 4.5, "2023-02": 0.0}}
+		if !reflect.DeepEqual(info.Dates, []string{"2023-01", "2023-02"}) || !reflect.DeepEqual(info.Data, want) {
+			t.Fatalf("cached openrank = %+v", info)
+		}
+		var single SingleDownloadService
+		if err := single.SetDataOneMetric(info, "report", "OpenRank"); err != nil || !reflect.DeepEqual(single.Data["openrank"], []float32{4.5, 0}) {
+			t.Errorf("single download: %v, %v", single.Data, err)
+		}
+		var batch BatchDownloadService
+		if err := batch.SetData([]RepoInfo{info}, "OPENRANK"); err != nil || !reflect.DeepEqual(batch.Data["Repo"], []interface{}{4.5, 0.0}) {
+			t.Errorf("batch download: %v, %v", batch.Data, err)
+		}
+		month := cache.queryMonth(repo, "oPeNrAnK", "2023-01")
+		if err := single.SetDataOneMonth(month, "month", 2023, 1, "OpenRank"); err != nil || single.MapDataOne["openrank"] != 4.5 {
+			t.Errorf("single month: %v, %v", single.MapDataOne, err)
+		}
+		stored := rows["openrank"]
+		if !stored.UpdatedAt.Equal(row.UpdatedAt) || !reflect.DeepEqual(stored.Data, cached(t, raw).Data) {
+			t.Error("fresh cache entry was modified")
+		}
+	})
+
+	t.Run("miss inserts once and another spelling hits", func(t *testing.T) {
+		rows := make(map[string]utils.CachedRepoInfo)
+		cache := store(t, rows)
+		http.DefaultTransport = monthlyTransport{baseURL + "activity.json", `{"2023":99,"2023Q1":4,"2023-03":2.5}`}
+		info := cache.query(repo, "AcTiViTy")
+		row, ok := rows["activity"]
+		want := map[string]map[string]interface{}{"activity": {"2023-03": 2.5}}
+		if !ok || len(rows) != 1 || !reflect.DeepEqual([]string(row.Dates), []string{"2023-03"}) {
+			t.Fatalf("inserted rows = %+v", rows)
+		}
+		if !reflect.DeepEqual(row.Data, utils.Datatype(want)) || !reflect.DeepEqual(info.Data, want) {
+			t.Fatalf("inserted data = %v, result = %v", row.Data, info.Data)
+		}
+		http.DefaultTransport = monthlyTransport{}
+		if again := cache.query(repo, "ACTIVITY"); !reflect.DeepEqual(again, info) {
+			t.Errorf("cache differs from fresh result: %+v", again)
+		}
+	})
+
+	t.Run("distinct metrics never share values", func(t *testing.T) {
+		cache := store(t, map[string]utils.CachedRepoInfo{
+			"stars":    cached(t, `{"stars":{"2023-01":7},"openrank":{"2023-01":99}}`),
+			"openrank": cached(t, `{"openrank":{"2023-01":4.5}}`),
+		})
+		stars := cache.query(repo, "StArS")
+		rank := cache.query(repo, "OPENRANK")
+		if len(stars.Data) != 1 || stars.Data["stars"]["2023-01"] != 7.0 || len(rank.Data) != 1 || rank.Data["openrank"]["2023-01"] != 4.5 {
+			t.Errorf("crossed metrics: %v, %v", stars.Data, rank.Data)
+		}
+		missing := cache.queryMonth(repo, "Stars", "2023Q1")
+		if series, ok := missing.Data["stars"]; !ok || len(series) != 0 || len(missing.Dates) != 0 {
+			t.Errorf("unexpected non-month result: %+v", missing)
+		}
+	})
+
+	t.Run("expired entry updates the same key", func(t *testing.T) {
+		stale := cached(t, `{"stars":{"2023-01":1}}`)
+		stale.UpdatedAt = time.Now().Add(-25 * time.Hour)
+		rows := map[string]utils.CachedRepoInfo{"stars": stale}
+		cache := store(t, rows)
+		http.DefaultTransport = monthlyTransport{baseURL + "stars.json", `{"2023Q1":9,"2023-02":8}`}
+		info := cache.query(repo, "Stars")
+		row := rows["stars"]
+		want := map[string]map[string]interface{}{"stars": {"2023-02": 8.0}}
+		if len(rows) != 1 || !reflect.DeepEqual([]string(row.Dates), []string{"2023-02"}) {
+			t.Errorf("updated rows = %+v", rows)
+		}
+		if !reflect.DeepEqual(row.Data, utils.Datatype(want)) || !reflect.DeepEqual(info.Data, want) {
+			t.Errorf("updated data = %v, result = %v", row.Data, info.Data)
+		}
+	})
+
+	t.Run("special metric uses lowercase parser and month key", func(t *testing.T) {
+		row := cached(t, `{"issue_response_time":{
+			"avg":{"2023":8,"2023-01":2.5},"levels":{"2023-01":[1,2]},
+			"quantile_0":{"2023-01":0},"quantile_1":{"2023-01":1},"quantile_2":{"2023-01":2},
+			"quantile_3":{"2023-01":3},"quantile_4":{"2023-01":4}}}`)
+		cache := store(t, map[string]utils.CachedRepoInfo{"issue_response_time": row})
+		month := cache.queryMonth(repo, "Issue_Response_Time", "2023-01")
+		values, ok := month.Data["issue_response_time"]["2023-01"].(map[string]interface{})
+		stats := month.SpecialData.IssueResponseTime["2023-01"]
+		if !ok || values["avg"] != 2.5 || stats.Avg != 2.5 || !reflect.DeepEqual(stats.Quantile, []float64{0, 1, 2, 3, 4}) {
+			t.Errorf("mixed-case special metric = %+v", month)
+		}
+	})
 }

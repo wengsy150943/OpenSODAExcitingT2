@@ -13,6 +13,7 @@ import (
 	"path"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -285,12 +286,22 @@ func (d *SingleDownloadService) SetData(source_ RepoInfo, target_ string) error 
 	return nil
 }
 
+// 查询结果使用小写键；直接传入的自定义 RepoInfo 仍可使用原有键名。
+func (r RepoInfo) downloadMetricKey(metric string) string {
+	key := strings.ToLower(metric)
+	if _, ok := r.Data[key]; ok {
+		return key
+	}
+	return metric
+}
+
 func (d *SingleDownloadService) SetDataOneMetric(source_ RepoInfo, target_ string, k string) error {
 	if !d.setSource(source_, target_) {
 		return nil
 	}
 	d.Data = make(map[string][]float32)
 
+	k = source_.downloadMetricKey(k)
 	v1, err := source_.Data[k]
 
 	if !err {
@@ -374,6 +385,7 @@ func (d *SingleDownloadService) SetDataOneMonth(source_ RepoInfo, target_ string
 	if !d.setSource(source_, target_) {
 		return nil
 	}
+	metric_ = source_.downloadMetricKey(metric_)
 	d.MapDataOne = make(map[string]float32)
 	d.Years = []int{year_}
 	d.InitYear = year_
@@ -602,7 +614,7 @@ func (d *BatchDownloadService) SetData(sources_ []RepoInfo, metric_ string) erro
 		}
 	}
 
-	if SpecialMetricForDownload[metric_] == true {
+	if SpecialMetricForDownload[strings.ToLower(metric_)] {
 		return errors.New("unsupported metric")
 	}
 
@@ -610,9 +622,10 @@ func (d *BatchDownloadService) SetData(sources_ []RepoInfo, metric_ string) erro
 
 	for _, repo := range sources_ {
 		name := repo.RepoName
+		series := repo.Data[repo.downloadMetricKey(metric_)]
 		tempList := make([]interface{}, 0)
 		for _, v := range d.Dates {
-			temp, ok := repo.Data[metric_][v]
+			temp, ok := series[v]
 			if ok {
 				tempList = append(tempList, temp)
 			} else {
