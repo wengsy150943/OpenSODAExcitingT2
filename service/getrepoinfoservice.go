@@ -22,16 +22,95 @@ type RepoInfo struct {
 	SpecialData utils.SpecialDataStructure
 }
 
-// 把特殊metric转存一份到specialData里
-func initSpecialDataStructure(data map[string]map[string]interface{}) utils.SpecialDataStructure {
-	var specialData utils.SpecialDataStructure
-	for k, v := range data {
-		parseFunction, ok := utils.Parse[k]
-		if ok {
-			specialData = parseFunction(v, specialData)
+func parseRepoMonth(key string) (time.Time, bool) {
+	month, err := time.Parse("2006-01", key)
+	return month, err == nil && month.Year() > 0
+}
+
+func sortedMonths(keys []string) []string {
+	months := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if _, ok := parseRepoMonth(key); ok {
+			months = append(months, key)
 		}
 	}
-	return specialData
+	sort.Strings(months)
+	return months
+}
+
+// utils.Parse 按 avg 的月份读取整组数据，不能对缺失的分位数或 levels 做类型断言。
+func completeStats(data map[string]interface{}, month string) bool {
+	for _, field := range Special_Value {
+		series, _ := data[field].(map[string]interface{})
+		if field == "levels" {
+			levels, ok := series[month].([]interface{})
+			if !ok {
+				return false
+			}
+			for _, value := range levels {
+				if _, ok := value.(float64); !ok {
+					return false
+				}
+			}
+		} else if _, ok := series[month].(float64); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// 网络响应和旧缓存都从指标数据重建月份，不沿用缓存中可能含年度、季度的 Dates。
+func monthlyRepoInfo(name, url, metric string, raw map[string]interface{}) RepoInfo {
+	series := raw
+	if Special_Metric[metric] {
+		series, _ = raw["avg"].(map[string]interface{})
+	}
+	keys := make([]string, 0, len(series))
+	for key := range series {
+		keys = append(keys, key)
+	}
+	values := make(map[string]interface{})
+	info := RepoInfo{
+		RepoName: name,
+		RepoUrl:  url,
+		Dates:    sortedMonths(keys),
+		Data:     map[string]map[string]interface{}{metric: values},
+	}
+	if len(info.Dates) == 0 {
+		return info
+	}
+
+	toParse := values
+	if Special_Metric[metric] {
+		toParse = make(map[string]interface{})
+		for _, field := range Special_Value {
+			src, _ := raw[field].(map[string]interface{})
+			dst := make(map[string]interface{})
+			for _, month := range info.Dates {
+				if value, ok := src[month]; ok {
+					dst[month] = value
+				}
+			}
+			values[field] = dst
+			toParse[field] = dst
+		}
+		// Data 保留已有的月值，只为完整的月份生成绘图用的统计数据。
+		avg := make(map[string]interface{})
+		for _, month := range info.Dates {
+			if completeStats(values, month) {
+				avg[month] = series[month]
+			}
+		}
+		toParse["avg"] = avg
+	} else {
+		for _, month := range info.Dates {
+			values[month] = raw[month]
+		}
+	}
+	if parse, ok := utils.Parse[metric]; ok {
+		info.SpecialData = parse(toParse, info.SpecialData)
+	}
+	return info
 }
 
 func GetUrlContent(url string, repo string, metric string) RepoInfo {
@@ -49,7 +128,6 @@ func GetUrlContent(url string, repo string, metric string) RepoInfo {
 	repoURL := "https://github.com/" + repo
 
 	var temp map[string]interface{}
-	data_list := map[string]interface{}{}
 	err = json.Unmarshal([]byte(body), &temp)
 	//有些metric会因为没有数据而不返回json
 	if err != nil {
@@ -75,54 +153,39 @@ func GetUrlContent(url string, repo string, metric string) RepoInfo {
 		}
 		return retr
 	}
-	// 获取日期并排序, 需要针对特殊情况做处理
-	if Special_Metric[metric] {
-		if data_list["avg"] != nil {
-			data_list = temp["avg"].(map[string]interface{})
-		}
-	} else {
-		data_list = temp
+	return monthlyRepoInfo(repo, repoURL, strings.ToLower(metric), temp)
+}
+
+// 只隔离 SQLite 读写，命中、刷新和插入共用同一套指标查询逻辑。
+type repoMetricCache struct {
+	read   func(*utils.CachedRepoInfo, string, string) error
+	insert func(string, string, string, string, []string, map[string]map[string]interface{}) error
+	update func(string, string, utils.Datestype, utils.Datatype) error
+}
+
+func sqliteRepoCache() repoMetricCache {
+	if !utils.TableExist("cached_repo_infos") {
+		utils.CreateTable(utils.CachedRepoInfo{})
 	}
-
-	dates := make([]string, len(data_list))
-	cnt := 0
-	for i := range data_list {
-		dates[cnt] = i
-		cnt++
+	return repoMetricCache{
+		read:   utils.ReadQuerySingleMetric,
+		insert: utils.InsertSingleQuery,
+		update: utils.UpdateSingleRow,
 	}
-	sort.Slice(dates, func(i, j int) bool { return dates[i] < dates[j] })
-
-	// 将数据赋值给RepoInfo，如果数据是9种特殊指标，解析为specialData；并赋给data
-	// 获取特殊指标对应的解析函数
-	var data map[string](map[string]interface{})
-	data = make(map[string](map[string]interface{}))
-	data[metric] = temp
-
-	ret := RepoInfo{
-		RepoName:    repo,
-		RepoUrl:     repoURL,
-		Month:       "",
-		Data:        data,
-		Dates:       dates,
-		SpecialData: initSpecialDataStructure(data),
-	}
-
-	return ret
 }
 
 func GetRepoInfoOfMetric(repo, metric string) RepoInfo {
-	BaseURL := "https://oss.x-lab.info/open_digger/github/"
-	url := BaseURL + repo + "/" + strings.ToLower(metric) + ".json"
-	//判断是否已经创建了缓存表
-	exists := utils.TableExist("cached_repo_infos")
-	if !exists {
-		utils.CreateTable(utils.CachedRepoInfo{})
-	}
+	return sqliteRepoCache().query(repo, metric)
+}
+
+func (cache repoMetricCache) query(repo, metric string) RepoInfo {
+	// SQLite 查询使用小写键，缓存内容、请求路径和写回也必须使用同一个键。
+	metric = strings.ToLower(metric)
+	url := "https://oss.x-lab.info/open_digger/github/" + repo + "/" + metric + ".json"
 	cachedrepoinfo := utils.CachedRepoInfo{}
-	//repoName := strings.Split(repo, "/")[1]
-	repoName := repo
+	name := repo[strings.LastIndexByte(repo, '/')+1:]
 	//先去缓存中查询该repo的信息是否被缓存
-	err := utils.ReadQuerySingleMetric(&cachedrepoinfo, repo, metric)
+	err := cache.read(&cachedrepoinfo, repo, metric)
 	//若缓存在sqlite中，则将缓存的值返回
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		//判断缓存是否最新
@@ -133,33 +196,41 @@ func GetRepoInfoOfMetric(repo, metric string) RepoInfo {
 		//更新时间超过24小时则重新获取并更新缓存
 		if duration > 24*time.Hour {
 			temp := GetUrlContent(url, repo, metric)
-			err := utils.UpdateSingleRow(repoName, metric, temp.Dates, temp.Data)
+			err := cache.update(repo, metric, temp.Dates, temp.Data)
 			if err != nil {
-				panic("update" + repoName + " " + metric + " faild")
+				panic("update" + repo + " " + metric + " faild")
 			}
+			temp.RepoName = name
+			return temp
 		}
-		ret := RepoInfo{
-			RepoName:    strings.Split(cachedrepoinfo.Reponame, "/")[1],
-			RepoUrl:     cachedrepoinfo.Repourl,
-			Month:       "",
-			Data:        cachedrepoinfo.Data,
-			Dates:       cachedrepoinfo.Dates,
-			SpecialData: initSpecialDataStructure(cachedrepoinfo.Data),
-		}
-		return ret
+		return monthlyRepoInfo(name, cachedrepoinfo.Repourl, metric, cachedrepoinfo.Data[metric])
 	}
 
 	ret := GetUrlContent(url, repo, metric)
-	ret.RepoName = strings.Split(ret.RepoName, "/")[1]
+	ret.RepoName = name
 	//查询结果插入缓存
-	utils.InsertSingleQuery(repoName, ret.RepoUrl, metric, "", ret.Dates, ret.Data)
+	cache.insert(repo, ret.RepoUrl, metric, "", ret.Dates, ret.Data)
 
 	return ret
 }
 
 func GetCertainRepoInfo(repo, metric, month string) RepoInfo {
-	repoInfo := GetRepoInfoOfMetric(repo, metric)
+	return sqliteRepoCache().queryMonth(repo, metric, month)
+}
+
+func (cache repoMetricCache) queryMonth(repo, metric, month string) RepoInfo {
+	metric = strings.ToLower(metric)
+	repoInfo := cache.query(repo, metric)
 	repoInfo.Month = month
+
+	// 单月查询不能把已过滤的键或没有数据的月份重新写回结果。
+	i := sort.SearchStrings(repoInfo.Dates, month)
+	if i == len(repoInfo.Dates) || repoInfo.Dates[i] != month {
+		repoInfo.Dates = []string{}
+		repoInfo.Data = map[string]map[string]interface{}{metric: {}}
+		repoInfo.SpecialData = utils.SpecialDataStructure{}
+		return repoInfo
+	}
 
 	data := make(map[string](map[string]interface{}))
 
