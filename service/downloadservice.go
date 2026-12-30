@@ -186,32 +186,29 @@ type SingleDownloadService struct {
 	Month      int
 }
 
+// 兼容直接传入的旧 RepoInfo。先过滤日期，再确定默认年月和各列的顺序。
+func (d *SingleDownloadService) setSource(source RepoInfo, target string) bool {
+	dates := sortedMonths(source.Dates)
+	if len(dates) == 0 || source.Data == nil {
+		*d = SingleDownloadService{}
+		return false
+	}
+	first, _ := parseRepoMonth(dates[0])
+	d.Target = target
+	d.Source = source.RepoUrl
+	d.Title = source.RepoName
+	d.Dates = dates
+	d.InitYear = first.Year()
+	d.InitMonth = int(first.Month())
+	d.QuantileStatsData = make(map[string]RaceLineData)
+	return true
+}
+
 func (d *SingleDownloadService) SetData(source_ RepoInfo, target_ string) error {
-	if source_.Dates[0] == "" || source_.Data == nil {
+	if !d.setSource(source_, target_) {
 		return nil
 	}
-
-	d.Target = target_
-	d.Source = source_.RepoUrl
-	d.Title = source_.RepoName
-	//fmt.Println(d.Title)
-	d.Dates = source_.Dates
-	d.Data = make(map[string]([]float32))
-	d.QuantileStatsData = make(map[string]RaceLineData)
-
-	initYear, err1 := strconv.Atoi(d.Dates[0][:4])
-	initMonth, err2 := strconv.Atoi(d.Dates[0][5:7])
-
-	if err1 != nil {
-		fmt.Println(err1)
-	}
-
-	if err2 != nil {
-		fmt.Println(err2)
-	}
-
-	d.InitYear = initYear
-	d.InitMonth = initMonth
+	d.Data = make(map[string][]float32)
 
 	for k, v := range source_.Data {
 		if k == "active_dates_and_times" {
@@ -289,34 +286,10 @@ func (d *SingleDownloadService) SetData(source_ RepoInfo, target_ string) error 
 }
 
 func (d *SingleDownloadService) SetDataOneMetric(source_ RepoInfo, target_ string, k string) error {
-	//保存在数据库中的空数据是"",从url获得的空数据是nil
-	if source_.Dates[0] == "" || source_.Data == nil {
+	if !d.setSource(source_, target_) {
 		return nil
 	}
-	d.Target = target_
-	d.Source = source_.RepoUrl
-	d.Title = source_.RepoName
-	//fmt.Println(d.Title)
-	d.Dates = source_.Dates
-	d.Data = make(map[string]([]float32))
-	d.QuantileStatsData = make(map[string]RaceLineData)
-	initYear := 0
-	initMonth := 0
-	if d.Dates != nil {
-		initYear, _ = strconv.Atoi(d.Dates[0][:4])
-		initMonth, _ = strconv.Atoi(d.Dates[0][5:7])
-	}
-
-	//if err1 != nil {
-	//	fmt.Println(err1)
-	//}
-	//
-	//if err2 != nil {
-	//	fmt.Println(err2)
-	//}
-
-	d.InitYear = initYear
-	d.InitMonth = initMonth
+	d.Data = make(map[string][]float32)
 
 	v1, err := source_.Data[k]
 
@@ -398,31 +371,16 @@ func (d *SingleDownloadService) SetDataOneMetric(source_ RepoInfo, target_ strin
 }
 
 func (d *SingleDownloadService) SetDataOneMonth(source_ RepoInfo, target_ string, year_ int, month_ int, metric_ string) error {
-	//保存在数据库中的空数据是"",从url获得的空数据是nil
-	if source_.Dates[0] == "" || source_.Data == nil {
+	if !d.setSource(source_, target_) {
 		return nil
 	}
-	d.Target = target_
-	d.Source = source_.RepoUrl
-	d.Title = source_.RepoName
-	//fmt.Println(d.Title)
-
-	d.Dates = source_.Dates
 	d.MapDataOne = make(map[string]float32)
 	d.Years = []int{year_}
 	d.InitYear = year_
 	d.InitMonth = month_
-	d.QuantileStatsData = make(map[string]RaceLineData)
 
 	valid := false
-
-	yearStr := strconv.Itoa(year_)
-	monthStr := strconv.Itoa(month_)
-	if len(monthStr) < 2 {
-		monthStr = "0" + monthStr
-	}
-
-	date := yearStr + "-" + monthStr
+	date := fmt.Sprintf("%04d-%02d", year_, month_)
 
 	//fmt.Println(date)
 	//
@@ -560,7 +518,9 @@ func (d *SingleDownloadService) SetDataOneMonth(source_ RepoInfo, target_ string
 }
 
 func (d *SingleDownloadService) Download() error {
-
+	if len(d.Dates) == 0 {
+		return nil
+	}
 	tmpl, err := template.ParseFiles("./assets/template/template.html")
 	if err != nil {
 		log.Fatal(err)
@@ -585,7 +545,9 @@ func (d *SingleDownloadService) Download() error {
 }
 
 func (d *SingleDownloadService) DownloadMonth() error {
-
+	if len(d.Dates) == 0 {
+		return nil
+	}
 	tmpl, err := template.ParseFiles("./assets/template/template_month.html")
 	if err != nil {
 		log.Fatal(err)
@@ -804,7 +766,11 @@ func getWordCloudData(data_ map[string]([][]string)) WordCloudData {
 
 	for key, item := range data_ {
 
-		year, err := strconv.Atoi(key[:4])
+		date, ok := parseRepoMonth(key)
+		if !ok {
+			continue
+		}
+		year, month := date.Year(), int(date.Month())
 		if year < yearMin {
 			yearMin = year
 		}
@@ -815,17 +781,6 @@ func getWordCloudData(data_ map[string]([][]string)) WordCloudData {
 
 		if wordCloudData[year] == nil {
 			wordCloudData[year] = make(map[int][]WordCloudDetailData)
-		}
-
-		if err != nil {
-			fmt.Println(err)
-			continue
-		}
-
-		month, err1 := strconv.Atoi(key[5:7])
-		if err != nil {
-			fmt.Println(err1)
-			continue
 		}
 
 		for _, value := range item {
@@ -857,6 +812,9 @@ func getWordCloudData(data_ map[string]([][]string)) WordCloudData {
 		}
 	}
 
+	if len(wordCloudData) == 0 {
+		return WordCloudData{}
+	}
 	// 计算数组的长度
 	length := yearMax - yearMin + 1
 
@@ -956,6 +914,9 @@ func getRaceLineData(data_ map[string]utils.QuantileStats) RaceLineData {
 
 	for _, k := range dates {
 		v := data_[k]
+		if len(v.Quantile) < 5 {
+			continue
+		}
 		raceDates = append(raceDates, k)
 		avg = append(avg, v.Avg)
 		quantile0 = append(quantile0, v.Quantile[0])
